@@ -1,6 +1,7 @@
 import io
 import os
 import re
+import tempfile
 import zipfile
 from copy import copy
 from datetime import datetime
@@ -10,8 +11,10 @@ import pandas as pd
 import pypdf
 import streamlit as st
 
-# Page configuration
 st.set_page_config(page_title="GO Folder Extractor", page_icon="📊", layout="wide")
+
+MAX_TOTAL_MB = 2048  # 2 GB combined upload limit across all selected zip files
+CHUNK_SIZE = 4 * 1024 * 1024  # 4 MB chunks for memory-safe streaming
 
 # Equipment columns matching the 'IOM' sheet in format.xlsx (Columns J to S -> indices 10 to 19)
 EQUIPMENT_COLS = {
@@ -29,6 +32,27 @@ EQUIPMENT_COLS = {
 
 # Regex to capture GO references like MGO2610977, RGO220273, KGO2610058
 GO_PATTERN = re.compile(r"\b([A-Z]{1,3}GO\d{5,10})\b", re.IGNORECASE)
+
+
+def stream_upload_to_temp_zip(uploaded_file) -> str:
+    """Streams an uploaded zip file to disk in chunks to keep memory usage low."""
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".zip")
+    try:
+        uploaded_file.seek(0)
+        while True:
+            chunk = uploaded_file.read(CHUNK_SIZE)
+            if not chunk:
+                break
+            tmp.write(chunk)
+        tmp.flush()
+        return tmp.name
+    except Exception:
+        tmp.close()
+        if os.path.exists(tmp.name):
+            os.remove(tmp.name)
+        raise
+    finally:
+        tmp.close()
 
 
 def extract_text_from_bytes(filename: str, file_bytes: bytes) -> str:
@@ -57,10 +81,7 @@ def extract_text_from_bytes(filename: str, file_bytes: bytes) -> str:
 
 
 def parse_folder_metadata(folder_name: str, combined_text: str) -> dict:
-    """
-    Extracts GO Reference, Project Name, Contractor Name, Consultant Name,
-    and Unit Quantities from folder name and inner file contents.
-    """
+    """Extracts GO Reference, Project Name, Contractor Name, Consultant Name, and Unit Quantities."""
     search_pool = f"{folder_name}\n{combined_text}"
 
     # 1. Extract GO Reference(s)
@@ -68,7 +89,6 @@ def parse_folder_metadata(folder_name: str, combined_text: str) -> dict:
     go_number = " ".join(go_matches) if go_matches else ""
 
     # 2. Parse Project Name & Contractor Name
-    # Supports folder formats like: "MGO2610977 - Al Saad School - GREENLINE ELECTROMECHANICAL LLC"
     clean_folder = GO_PATTERN.sub("", folder_name).strip(" -_")
     parts = [p.strip() for p in re.split(r"\s+-\s+|_", clean_folder) if p.strip()]
 
@@ -76,7 +96,6 @@ def parse_folder_metadata(folder_name: str, combined_text: str) -> dict:
     contractor_name = parts[1] if len(parts) >= 2 else ""
     consultant_name = ""
 
-    # Refine from inner document text if labeled fields exist
     proj_match = re.search(r"(?:Project\s*Name|Project)\s*[:\-]\s*(.+)", combined_text, re.IGNORECASE)
     if proj_match:
         project_name = proj_match.group(1).strip().splitlines()[0]
@@ -92,7 +111,6 @@ def parse_folder_metadata(folder_name: str, combined_text: str) -> dict:
     # 3. Extract Unit Quantities per equipment type
     quantities = {eq: None for eq in EQUIPMENT_COLS}
     for eq in EQUIPMENT_COLS:
-        # Matches patterns like "FCU: 12", "FCU - 12", "12 FCU", "12 Nos FCU", or "FCU Qty: 12"
         escaped_eq = re.escape(eq)
         patterns = [
             rf"\b{escaped_eq}\b\s*(?:Qty|Quantity|Nos\.?)?\s*[:\-=]?\s*(\d+)",
@@ -118,56 +136,101 @@ def parse_folder_metadata(folder_name: str, combined_text: str) -> dict:
     }
 
 
-def process_zip_archive(uploaded_zip) -> tuple[list[dict], list[dict]]:
-    """Groups zip entries by folder, extracts data, and skips duplicate GO references."""
-    folders_files: dict[str, list[tuple[str, bytes]]] = {}
-
-    with zipfile.ZipFile(uploaded_zip, "r") as zf:
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
-            # Normalize path and ignore macOS metadata
-            parts = [p for p in info.filename.split("/") if p and not p.startswith("__MACOSX")]
-            if not parts or parts[-1].startswith("."):
-                continue
-
-            # Determine the folder representing each GO entry
-            # Handles both "FolderA/file.pdf" and "RootZipFolder/FolderA/file.pdf"
-            if len(parts) >= 3:
-                folder_key = parts[-2]
-            elif len(parts) == 2:
-                folder_key = parts[0]
-            else:
-                folder_key = os.path.splitext(parts[0])[0]
-
-            folders_files.setdefault(folder_key, []).append((parts[-1], zf.read(info.filename)))
-
+def process_multiple_zips(uploaded_zips) -> tuple[list[dict], list[dict], list[dict]]:
+    """
+    Merges multiple uploaded zip files into one deduplicated record list,
+    skipping duplicate GO references across all uploaded archives.
+    """
     extracted_rows = []
     skipped_log = []
+    archive_summary = []
     seen_go_numbers = set()
 
-    for folder_name, files in sorted(folders_files.items()):
-        combined_text = ""
-        for fname, fbytes in files:
-            combined_text += f"\n--- {fname} ---\n" + extract_text_from_bytes(fname, fbytes)
+    progress_bar = st.progress(0, text="Preparing multi-zip batch...")
+    total_zips = len(uploaded_zips)
 
-        record = parse_folder_metadata(folder_name, combined_text)
-        record["source_folder"] = folder_name
-        go_ref = record["go_number"]
+    for zip_idx, uploaded_zip in enumerate(uploaded_zips):
+        tmp_path = None
+        zip_extracted_count = 0
+        zip_skipped_count = 0
+        zip_size_mb = uploaded_zip.size / (1024 * 1024)
 
-        if not go_ref:
-            skipped_log.append({"Folder": folder_name, "GO Reference": "N/A", "Reason": "No GO Reference found"})
-            continue
+        try:
+            progress_bar.progress(
+                int((zip_idx / total_zips) * 100),
+                text=f"Processing {uploaded_zip.name} ({zip_idx + 1} of {total_zips})...",
+            )
+            tmp_path = stream_upload_to_temp_zip(uploaded_zip)
 
-        # Check for duplicate GO Reference
-        if go_ref in seen_go_numbers:
-            skipped_log.append({"Folder": folder_name, "GO Reference": go_ref, "Reason": "Duplicate GO Reference skipped"})
-            continue
+            folders_files: dict[str, list[tuple[str, bytes]]] = {}
+            with zipfile.ZipFile(tmp_path, "r") as zf:
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    parts = [p for p in info.filename.split("/") if p and not p.startswith("__MACOSX")]
+                    if not parts or parts[-1].startswith("."):
+                        continue
 
-        seen_go_numbers.add(go_ref)
-        extracted_rows.append(record)
+                    if len(parts) >= 3:
+                        folder_key = parts[-2]
+                    elif len(parts) == 2:
+                        folder_key = parts[0]
+                    else:
+                        folder_key = os.path.splitext(parts[0])[0]
 
-    return extracted_rows, skipped_log
+                    folders_files.setdefault(folder_key, []).append((parts[-1], zf.read(info.filename)))
+
+            for folder_name, files in sorted(folders_files.items()):
+                combined_text = ""
+                for fname, fbytes in files:
+                    combined_text += f"\n--- {fname} ---\n" + extract_text_from_bytes(fname, fbytes)
+
+                record = parse_folder_metadata(folder_name, combined_text)
+                record["source_zip"] = uploaded_zip.name
+                record["source_folder"] = folder_name
+                go_ref = record["go_number"]
+
+                if not go_ref:
+                    zip_skipped_count += 1
+                    skipped_log.append({
+                        "Zip File": uploaded_zip.name,
+                        "Folder": folder_name,
+                        "GO Reference": "N/A",
+                        "Reason": "No GO Reference found",
+                    })
+                    continue
+
+                if go_ref in seen_go_numbers:
+                    zip_skipped_count += 1
+                    skipped_log.append({
+                        "Zip File": uploaded_zip.name,
+                        "Folder": folder_name,
+                        "GO Reference": go_ref,
+                        "Reason": "Duplicate GO Reference skipped",
+                    })
+                    continue
+
+                seen_go_numbers.add(go_ref)
+                extracted_rows.append(record)
+                zip_extracted_count += 1
+
+            archive_summary.append({
+                "Zip File": uploaded_zip.name,
+                "Size (MB)": round(zip_size_mb, 2),
+                "Folders Found": len(folders_files),
+                "Added": zip_extracted_count,
+                "Skipped": zip_skipped_count,
+            })
+
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
+    progress_bar.progress(100, text=f"Completed {total_zips} zip file(s).")
+    return extracted_rows, skipped_log, archive_summary
 
 
 def copy_row_style(ws, src_row: int, dst_row: int, max_col: int = 22):
@@ -184,7 +247,7 @@ def copy_row_style(ws, src_row: int, dst_row: int, max_col: int = 22):
 
 
 def build_excel_from_template(records: list[dict], engineer_name: str, template_path: str = "format.xlsx") -> bytes:
-    """Populates the IOM sheet of format.xlsx while preserving structure and summary rows."""
+    """Populates a single merged IOM sheet in format.xlsx from all deduplicated records."""
     wb = openpyxl.load_workbook(template_path)
     ws = wb["IOM"]
 
@@ -192,7 +255,6 @@ def build_excel_from_template(records: list[dict], engineer_name: str, template_
         ws["A5"] = f"Chennai Engineer Name : {engineer_name.strip()}"
 
     start_row = 7
-    # Clear existing sample data rows (rows 7 to 112) before writing new records
     for r in range(start_row, 113):
         for c in range(1, 23):
             ws.cell(r, c).value = None
@@ -204,20 +266,19 @@ def build_excel_from_template(records: list[dict], engineer_name: str, template_
         if row_num > start_row:
             copy_row_style(ws, start_row, row_num)
 
-        ws.cell(row_num, 1, idx)                         # Col A: IOM No
-        ws.cell(row_num, 2, rec["go_number"])            # Col B: GO Number No
-        ws.cell(row_num, 4, rec["project_name"])         # Col D: Project Name
-        ws.cell(row_num, 5, rec["consultant_name"])      # Col E: Consultant Name
-        ws.cell(row_num, 6, rec["contractor_name"])      # Col F: Contractor Name
-        ws.cell(row_num, 7, today)                       # Col G: Request Received Date
-        ws.cell(row_num, 9, today)                       # Col I: Actual Submission Date
+        ws.cell(row_num, 1, idx)                    # Col A: IOM No
+        ws.cell(row_num, 2, rec["go_number"])       # Col B: GO Number No
+        ws.cell(row_num, 4, rec["project_name"])    # Col D: Project Name
+        ws.cell(row_num, 5, rec["consultant_name"]) # Col E: Consultant Name
+        ws.cell(row_num, 6, rec["contractor_name"]) # Col F: Contractor Name
+        ws.cell(row_num, 7, today)                  # Col G: Request Received Date
+        ws.cell(row_num, 9, today)                  # Col I: Actual Submission Date
 
         for eq_name, col_idx in EQUIPMENT_COLS.items():
             qty = rec["quantities"].get(eq_name)
             if qty:
                 ws.cell(row_num, col_idx, qty)
 
-    # Update Summary PJT Qty in row 116 if present
     if ws.cell(115, 1).value == "PJT Qty":
         ws.cell(116, 1, len(records))
 
@@ -228,65 +289,88 @@ def build_excel_from_template(records: list[dict], engineer_name: str, template_
 
 
 # --- Streamlit UI ---
-st.title("📊 GO Project & Unit Extractor")
+st.title("📊 GO Project & Unit Extractor (Multi-Zip up to 2 GB)")
 st.markdown(
-    "Upload a `.zip` file containing individual project folders. "
-    "The app extracts each unique **GO Reference**, **Project Name**, **Contractor Name**, "
-    "and **Unit Quantities** into your `format.xlsx` template while skipping duplicate GO numbers."
+    "Select **two or more `.zip` files** (up to **2048 MB / 2 GB** combined) to merge their "
+    "unique GO folders into **one single Excel file**, skipping duplicate GO references across all zips."
 )
 
 with st.sidebar:
     st.header("Settings")
     engineer_name = st.text_input("Engineer Name", value="SAHUBAR SATHICK")
-    st.info("Ensure `format.xlsx` is present in the root directory of your GitHub repository.")
+    st.caption(f"Combined limit: **{MAX_TOTAL_MB} MB (2 GB)**")
+    st.info("Keep `.streamlit/config.toml` (`maxUploadSize = 2048`) and `format.xlsx` in your repo root.")
 
-uploaded_zip = st.file_uploader("Upload Zipped Folders (.zip)", type=["zip"])
+uploaded_zips = st.file_uploader(
+    "Select 2 or more Zipped Folders (.zip) — Up to 2 GB total",
+    type=["zip"],
+    accept_multiple_files=True,
+)
 
-if uploaded_zip is not None:
-    if not os.path.exists("format.xlsx"):
+if uploaded_zips:
+    total_size_bytes = sum(f.size for f in uploaded_zips)
+    total_size_mb = total_size_bytes / (1024 * 1024)
+
+    st.caption(
+        f"Selected **{len(uploaded_zips)}** zip file(s) — Combined size: **{total_size_mb:.2f} MB** / {MAX_TOTAL_MB} MB"
+    )
+
+    if total_size_mb > MAX_TOTAL_MB:
+        st.error(
+            f"Combined upload size ({total_size_mb:.2f} MB) exceeds the {MAX_TOTAL_MB} MB (2 GB) limit. "
+            "Remove one or more zip files and try again."
+        )
+    elif not os.path.exists("format.xlsx"):
         st.error("Template file `format.xlsx` not found in the repository root.")
     else:
-        with st.spinner("Scanning zipped folders and removing duplicates..."):
-            records, skipped = process_zip_archive(uploaded_zip)
+        records, skipped, archive_summary = process_multiple_zips(uploaded_zips)
 
-        col1, col2 = st.columns(2)
-        col1.metric("Unique GO Folders Extracted", len(records))
-        col2.metric("Duplicates / Skipped Folders", len(skipped))
+        col1, col2, col3 = st.columns(3)
+        col1.metric("Zip Files Merged", len(uploaded_zips))
+        col2.metric("Unique GO Rows in Excel", len(records))
+        col3.metric("Duplicates / Skipped", len(skipped))
 
         if records:
-            st.subheader("Extracted Preview (Editable before export)")
-            preview_data = []
-            for r in records:
-                row_dict = {
+            st.subheader("Merged Preview (Editable before export)")
+            preview_data = [
+                {
+                    "Source Zip": r.get("source_zip", ""),
                     "GO Number": r["go_number"],
                     "Project Name": r["project_name"],
                     "Consultant Name": r["consultant_name"],
                     "Contractor Name": r["contractor_name"],
                     **{k: (v if v is not None else 0) for k, v in r["quantities"].items()},
                 }
-                preview_data.append(row_dict)
+                for r in records
+            ]
 
             edited_df = st.data_editor(pd.DataFrame(preview_data), use_container_width=True, num_rows="dynamic")
 
-            # Sync any manual edits made in the Streamlit table back to records
-            final_records = []
-            for _, row in edited_df.iterrows():
-                final_records.append({
+            final_records = [
+                {
                     "go_number": str(row["GO Number"]).strip(),
                     "project_name": str(row["Project Name"]).strip(),
                     "consultant_name": str(row["Consultant Name"]).strip(),
                     "contractor_name": str(row["Contractor Name"]).strip(),
-                    "quantities": {eq: (int(row[eq]) if pd.notna(row[eq]) and int(row[eq]) > 0 else None) for eq in EQUIPMENT_COLS},
-                })
+                    "quantities": {
+                        eq: (int(row[eq]) if pd.notna(row[eq]) and int(row[eq]) > 0 else None)
+                        for eq in EQUIPMENT_COLS
+                    },
+                }
+                for _, row in edited_df.iterrows()
+            ]
 
             excel_bytes = build_excel_from_template(final_records, engineer_name)
             st.download_button(
-                label="⬇️ Download Populated Excel Sheet",
+                label="⬇️ Download Single Merged Excel Sheet",
                 data=excel_bytes,
-                file_name=f"IOM_Report_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx",
+                file_name=f"Merged_IOM_Report_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 type="primary",
             )
+
+        with st.expander("View Per-Zip Batch Summary"):
+            st.dataframe(pd.DataFrame(archive_summary), use_container_width=True)
 
         if skipped:
             with st.expander("View Skipped Folders & Duplicate GO References"):
